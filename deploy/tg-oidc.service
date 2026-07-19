@@ -1,0 +1,23 @@
+[Unit]
+Description=Telegram -> OIDC bridge for Forgejo
+After=network.target
+
+[Service]
+Type=simple
+User=tgoidc
+Group=tgoidc
+EnvironmentFile=/opt/telegram-oidc/tg-oidc.env
+WorkingDirectory=/opt/telegram-oidc
+ExecStart=/opt/telegram-oidc/tg-oidc
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/telegram-oidc
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
