@@ -13,7 +13,7 @@ which is domain-agnostic: **one bot serves every front-end domain**.
 
 As a bonus, deep-link login requires the user to press *Start*, which is exactly
 what lets a bot DM them later — so each login records the user's `chat_id`
-(`OIDC_STORE_PATH`) as the foundation for future notifications.
+(`OIDC_STORE_PATH`), which powers notifications below.
 
 ## Flow
 
@@ -37,11 +37,32 @@ the whole flow stays on `.kz`. The bridge accepts any redirect host in
 the host they started on. Forgejo's server-side token call still uses `.me`; the
 bridge compares `redirect_uri` on the canonical host so both legs match.
 
+## Notifications
+
+A Forgejo **system webhook** (type *Forgejo*, POST `/forgejo-hook`) turns repo
+activity into DMs. Forgejo itself needs no patching — only that webhook plus
+`ALLOWED_HOST_LIST = loopback` in `app.ini`.
+
+- **Auth**: HMAC-SHA256 of the raw body against `FORGEJO_WEBHOOK_SECRET`, read
+  from `X-Forgejo-Signature`. Unset secret ⇒ the endpoint 503s.
+- **Events**: issues and PRs opened/closed/reopened/merged, comments, and
+  reviews. Routing keys off `X-Forgejo-Event-Type`, not `X-Forgejo-Event` —
+  the latter collapses review kinds into an ambiguous `pull_request_comment`.
+  Label, milestone, assign and branch-sync events are deliberately dropped.
+- **Recipients**: repo owner, thread author, assignees and requested reviewers,
+  deduped, **minus the actor** (no self-notifications). Logins with no recorded
+  `chat_id` are skipped — a user gets DMs only once they've logged in via the bridge.
+- Forgejo's login equals the Telegram `@username` (it comes from
+  `preferred_username`), which is what makes the payload→`chat_id` join work.
+
+Note a merge arrives as `action: "closed"` with `pull_request.merged == true`;
+there is no `merged` action.
+
 ## Endpoints
 
 `/.well-known/openid-configuration`, `/jwks.json`, `/authorize`, `/poll`,
-`/tg-webhook` (Telegram, secret-header protected), `/token`, `/userinfo`,
-`/healthz`.
+`/tg-webhook` (Telegram, secret-header protected), `/forgejo-hook`
+(Forgejo, HMAC-signed), `/token`, `/userinfo`, `/healthz`.
 
 ## Build & deploy
 

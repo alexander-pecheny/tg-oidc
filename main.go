@@ -9,8 +9,8 @@
 //	  bot asks the user to confirm -> callback_query -> session ready
 //	/poll sees ready -> issues auth code -> Forgejo /token -> id_token (RS256)
 //
-// The webhook also records each user's chat_id (JSON store) so a future
-// notification feature can DM them. Pure standard library, static binary.
+// The webhook also records each user's chat_id (JSON store), which /forgejo-hook
+// uses to DM repo activity to the people involved. Pure standard library.
 package main
 
 import (
@@ -22,10 +22,13 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"html"
 	"html/template"
+	"io"
 	"log"
 	"math/big"
 	"net/http"
@@ -49,6 +52,7 @@ type config struct {
 	clientID, clientSecret, redirect string
 	keyPath, emailDomain, listenAddr string
 	webhookSecret, storePath         string
+	forgejoSecret                    string // shared secret for /forgejo-hook
 }
 
 func env(k, def string) string {
@@ -240,6 +244,20 @@ func (st *userStore) count() int {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return len(st.m)
+}
+
+// byUsername resolves a Forgejo login to a stored user. Forgejo derives the
+// login from the id_token's preferred_username, i.e. the Telegram @username,
+// so the two match; compare case-insensitively since Forgejo lowercases.
+func (st *userStore) byUsername(name string) (userRec, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, r := range st.m {
+		if strings.EqualFold(r.Username, name) {
+			return r, true
+		}
+	}
+	return userRec{}, false
 }
 
 // --- Telegram Bot API helper ---
@@ -515,6 +533,180 @@ func (s *server) onCallback(cb *tgCallback) {
 	}
 }
 
+// --- Forgejo notifications ---
+//
+// Forgejo posts here via a system webhook of type "Forgejo". Routing uses the
+// X-Forgejo-Event-Type header (the fine-grained one; plain X-Forgejo-Event
+// collapses review kinds into ambiguous groups). Recipients are the people
+// involved in the thread, minus whoever caused the event.
+
+type fjUser struct {
+	Login string `json:"login"`
+}
+type fjThread struct { // shared shape of issue and pull_request
+	Number             int64    `json:"number"`
+	Title              string   `json:"title"`
+	HTMLURL            string   `json:"html_url"`
+	Merged             bool     `json:"merged"`
+	User               fjUser   `json:"user"`
+	Assignees          []fjUser `json:"assignees"`
+	RequestedReviewers []fjUser `json:"requested_reviewers"`
+}
+type fjPayload struct {
+	Action      string    `json:"action"`
+	Issue       *fjThread `json:"issue"`
+	PullRequest *fjThread `json:"pull_request"`
+	Comment     *struct {
+		Body    string `json:"body"`
+		HTMLURL string `json:"html_url"`
+	} `json:"comment"`
+	Review *struct {
+		Content string `json:"content"`
+	} `json:"review"`
+	Repository struct {
+		FullName string `json:"full_name"`
+		Owner    fjUser `json:"owner"`
+	} `json:"repository"`
+	Sender fjUser `json:"sender"`
+}
+
+// thread returns whichever of issue/pull_request this payload carries.
+func (p *fjPayload) thread() *fjThread {
+	if p.PullRequest != nil {
+		return p.PullRequest
+	}
+	return p.Issue
+}
+
+func trunc(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > n {
+		return strings.TrimSpace(string(r[:n])) + "…"
+	}
+	return s
+}
+
+// notifyText renders the DM, or "" for events not worth a notification.
+func notifyText(eventType string, p *fjPayload) string {
+	t := p.thread()
+	if t == nil {
+		return ""
+	}
+	esc := html.EscapeString
+	var verb, body string
+
+	switch eventType {
+	case "issues", "pull_request":
+		kind := "issue"
+		if eventType == "pull_request" {
+			kind = "PR"
+		}
+		switch {
+		case p.Action == "opened":
+			verb = "opened " + kind
+		case p.Action == "reopened":
+			verb = "reopened " + kind
+		case p.Action == "closed" && t.Merged:
+			verb = "merged " + kind
+		case p.Action == "closed":
+			verb = "closed " + kind
+		default:
+			return "" // edits, labels, milestones, sync: too noisy
+		}
+	case "issue_comment", "pull_request_comment":
+		if p.Action != "created" || p.Comment == nil {
+			return ""
+		}
+		verb, body = "commented on", p.Comment.Body
+	case "pull_request_review_approved":
+		verb = "approved"
+	case "pull_request_review_rejected":
+		verb = "requested changes on"
+	case "pull_request_review_comment":
+		verb = "reviewed"
+	default:
+		return ""
+	}
+	if p.Review != nil && body == "" {
+		body = p.Review.Content
+	}
+
+	msg := fmt.Sprintf("<b>%s</b>\n%s %s <a href=\"%s\">#%d %s</a>",
+		esc(p.Repository.FullName), esc(p.Sender.Login), verb,
+		esc(t.HTMLURL), t.Number, esc(trunc(t.Title, 120)))
+	if b := trunc(body, 300); b != "" {
+		msg += "\n\n<i>" + esc(b) + "</i>"
+	}
+	return msg
+}
+
+// recipients collects everyone involved in the thread, deduped, minus the
+// actor, keeping only users the bridge has a chat_id for.
+func (s *server) recipients(p *fjPayload) []userRec {
+	logins := []string{p.Repository.Owner.Login}
+	if t := p.thread(); t != nil {
+		logins = append(logins, t.User.Login)
+		for _, u := range append(t.Assignees, t.RequestedReviewers...) {
+			logins = append(logins, u.Login)
+		}
+	}
+	var out []userRec
+	seen := map[string]bool{strings.ToLower(p.Sender.Login): true}
+	for _, l := range logins {
+		k := strings.ToLower(l)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		if r, ok := s.store.byUsername(l); ok {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (s *server) forgejoHook(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, "read", 400)
+		return
+	}
+	if s.cfg.forgejoSecret == "" {
+		http.Error(w, "notifications not configured", 503)
+		return
+	}
+	mac := hmac.New(sha256.New, []byte(s.cfg.forgejoSecret))
+	mac.Write(raw)
+	want := mac.Sum(nil)
+	got, err := hex.DecodeString(r.Header.Get("X-Forgejo-Signature"))
+	if err != nil || !hmac.Equal(got, want) {
+		http.Error(w, "bad signature", 403)
+		return
+	}
+	var p fjPayload
+	if json.Unmarshal(raw, &p) != nil {
+		http.Error(w, "bad payload", 400)
+		return
+	}
+	// Answer Forgejo immediately; Telegram calls can be slow.
+	w.WriteHeader(200)
+	et := r.Header.Get("X-Forgejo-Event-Type")
+	text := notifyText(et, &p)
+	if text == "" {
+		return
+	}
+	go func() {
+		for _, u := range s.recipients(&p) {
+			if _, err := s.tg("sendMessage", map[string]any{
+				"chat_id": u.ChatID, "text": text, "parse_mode": "HTML",
+				"link_preview_options": map[string]any{"is_disabled": true},
+			}); err != nil {
+				log.Printf("notify %s (%s): %v", u.Username, et, err)
+			}
+		}
+	}()
+}
+
 func (s *server) clientOK(r *http.Request) bool {
 	var cid, csec string
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Basic ") {
@@ -617,6 +809,7 @@ func main() {
 		listenAddr:    env("OIDC_LISTEN", "127.0.0.1:9675"),
 		webhookSecret: env("TELEGRAM_WEBHOOK_SECRET", randTok(24)),
 		storePath:     env("OIDC_STORE_PATH", "/opt/telegram-oidc/users.json"),
+		forgejoSecret: os.Getenv("FORGEJO_WEBHOOK_SECRET"),
 	}
 	iu, err := url.Parse(cfg.issuer)
 	if err != nil {
@@ -642,6 +835,7 @@ func main() {
 	mux.HandleFunc("GET /authorize", s.authorize)
 	mux.HandleFunc("GET /poll", s.poll)
 	mux.HandleFunc("POST /tg-webhook", s.webhook)
+	mux.HandleFunc("POST /forgejo-hook", s.forgejoHook)
 	mux.HandleFunc("POST /token", s.token)
 	mux.HandleFunc("GET /userinfo", s.userinfo)
 
