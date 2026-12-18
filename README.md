@@ -26,6 +26,12 @@ what lets a bot DM them later — so each login records the user's `chat_id`
    Forgejo redirect (on whichever domain the user started).
 5. Forgejo `/token` → RS256 `id_token`.
 
+Finishing step 4 also sets a 90-day `tgoidc_remember` cookie, HMAC-signed with
+a key derived from `private.pem`. While it is valid, `/authorize` skips the
+Telegram steps and redirects straight back with a code, renewing the cookie. A
+`prompt=none` request without it gets `error=login_required`, which makes
+Forgejo retry interactively. Replacing `private.pem` revokes every cookie.
+
 Telegram gives no email, so the bridge synthesizes `<user>@OIDC_EMAIL_DOMAIN`.
 
 ## Multi-domain

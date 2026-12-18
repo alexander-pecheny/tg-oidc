@@ -45,6 +45,9 @@ const (
 	loginTTL = 300 * time.Second // deep-link login session lifetime
 	codeTTL  = 120 * time.Second // auth code lifetime
 	tokenTTL = 3600              // access/id token lifetime (seconds)
+
+	rememberCookie = "tgoidc_remember"
+	rememberTTL    = 90 * 24 * time.Hour
 )
 
 type config struct {
@@ -94,6 +97,12 @@ type grant struct {
 	redirect string
 	expires  time.Time
 }
+
+// remembered is the signed payload of the remember-me cookie.
+type remembered struct {
+	Claims claims `json:"c"`
+	Exp    int64  `json:"exp"`
+}
 type accessTok struct {
 	claims  claims
 	expires time.Time
@@ -106,6 +115,7 @@ type server struct {
 
 	issScheme, issHost, issPath string
 	allowHost                   map[string]bool // hosts allowed as redirect_uri host
+	rememberKey                 []byte
 	store                       *userStore
 
 	mu       sync.Mutex
@@ -126,6 +136,50 @@ func (s *server) canonRedirect(raw string) string {
 	u.Scheme, u.Host = s.issScheme, s.issHost
 	return u.String()
 }
+
+func (s *server) mac(body []byte) []byte {
+	m := hmac.New(sha256.New, s.rememberKey)
+	m.Write(body)
+	return m.Sum(nil)
+}
+
+// setRemember lets a browser that finished a Telegram login skip the next one.
+func (s *server) setRemember(w http.ResponseWriter, c claims) {
+	body, _ := json.Marshal(remembered{Claims: c, Exp: time.Now().Add(rememberTTL).Unix()})
+	http.SetCookie(w, &http.Cookie{
+		Name: rememberCookie, Value: b64u(body) + "." + b64u(s.mac(body)),
+		Path: s.issPath + "/", MaxAge: int(rememberTTL.Seconds()),
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *server) rememberedClaims(r *http.Request) (claims, bool) {
+	ck, err := r.Cookie(rememberCookie)
+	if err != nil {
+		return claims{}, false
+	}
+	p, sig, _ := strings.Cut(ck.Value, ".")
+	body, err1 := base64.RawURLEncoding.DecodeString(p)
+	mac, err2 := base64.RawURLEncoding.DecodeString(sig)
+	if err1 != nil || err2 != nil || !hmac.Equal(mac, s.mac(body)) {
+		return claims{}, false
+	}
+	var v remembered
+	if json.Unmarshal(body, &v) != nil || v.Exp < time.Now().Unix() {
+		return claims{}, false
+	}
+	return v.Claims, true
+}
+
+// issueCode mints an auth code; the caller holds s.mu.
+func (s *server) issueCode(c claims, nonce, redirect string) string {
+	code := randTok(24)
+	s.codes[code] = grant{claims: c, nonce: nonce, redirect: redirect, expires: time.Now().Add(codeTTL)}
+	s.gc()
+	return code
+}
+
+func callbackURL(redirect string, v url.Values) string { return redirect + "?" + v.Encode() }
 
 func loadOrCreateKey(path string) *rsa.PrivateKey {
 	if data, err := os.ReadFile(path); err == nil {
@@ -383,6 +437,18 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "redirect_uri mismatch", 400)
 		return
 	}
+	if c, ok := s.rememberedClaims(r); ok {
+		s.setRemember(w, c)
+		s.mu.Lock()
+		code := s.issueCode(c, q.Get("nonce"), q.Get("redirect_uri"))
+		s.mu.Unlock()
+		http.Redirect(w, r, callbackURL(q.Get("redirect_uri"), url.Values{"code": {code}, "state": {q.Get("state")}}), http.StatusFound)
+		return
+	}
+	if q.Get("prompt") == "none" {
+		http.Redirect(w, r, callbackURL(q.Get("redirect_uri"), url.Values{"error": {"login_required"}, "state": {q.Get("state")}}), http.StatusFound)
+		return
+	}
 	if s.cfg.botToken == "" || s.cfg.botUser == "" {
 		http.Error(w, "bridge not configured: bot token/username missing", 503)
 		return
@@ -418,12 +484,11 @@ func (s *server) poll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.issued == "" {
-		p.issued = randTok(24)
-		s.codes[p.issued] = grant{claims: p.cl, nonce: p.nonce, redirect: p.redirect, expires: time.Now().Add(codeTTL)}
+		p.issued = s.issueCode(p.cl, p.nonce, p.redirect)
 		s.pendings[sid] = p
-		s.gc()
 	}
-	redir := p.redirect + "?" + url.Values{"code": {p.issued}, "state": {p.state}}.Encode()
+	s.setRemember(w, p.cl)
+	redir := callbackURL(p.redirect, url.Values{"code": {p.issued}, "state": {p.state}})
 	writeJSON(w, 200, map[string]string{"status": "ready", "redirect": redir})
 }
 
@@ -822,10 +887,11 @@ func main() {
 		}
 	}
 	priv := loadOrCreateKey(cfg.keyPath)
+	rk := sha256.Sum256(append([]byte("tg-oidc remember\x00"), x509.MarshalPKCS1PrivateKey(priv)...))
 	s := &server{
 		cfg: cfg, priv: priv, jwks: buildJWKS(&priv.PublicKey),
 		issScheme: iu.Scheme, issHost: iu.Host, issPath: iu.Path,
-		allowHost: allow, store: openStore(cfg.storePath),
+		allowHost: allow, store: openStore(cfg.storePath), rememberKey: rk[:],
 		pendings: map[string]pending{}, codes: map[string]grant{}, access: map[string]accessTok{},
 	}
 	mux := http.NewServeMux()
